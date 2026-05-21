@@ -1,0 +1,5 @@
+{
+  "name": "BFJ_PowerMonitor_MatrixControl",
+  "build": { "libArchive": false },
+  "dependencies": {}
+}

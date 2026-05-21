@@ -1,0 +1,18 @@
+[project]
+name = "wled"
+version = "0.1.0"
+description = "Add your description here"
+requires-python = ">=3.14"
+dependencies = [
+    "esptool>=5.2.0",
+    "platformio>=6.1.19",
+]
+
+[dependency-groups]
+dev = [
+    "fastapi>=0.136.1",
+    "pytest>=9.0.3",
+    "python-multipart>=0.0.20",
+    "textual>=8.2.7",
+    "uvicorn>=0.34.0",
+]
