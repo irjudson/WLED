@@ -1,0 +1,353 @@
+// Host tests for LedControllerV20: the sign engine (sign_engine.h) and the J4 frame order (j4_frame.h), the
+// latter against the real board library ledv20 on the board repository's fake I2C board (fake_board.h).
+// Build and run: `make -C usermods/LedControllerV20/test/host test`.
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "board_config.h"
+#include "channel_ctrl.h"
+#include "fake_board.h"
+#include "j4_frame.h"
+#include "pins.h"
+#include "sign_engine.h"
+
+using namespace ledv20sign;
+
+static int g_checks = 0, g_fail = 0;
+static const char* g_test = "";
+static const char* g_page = "";
+#define CHECK(c)                                                           \
+  do {                                                                     \
+    ++g_checks;                                                            \
+    if (!(c)) {                                                            \
+      ++g_fail;                                                            \
+      std::printf("FAIL %s:%d [%s] %s\n", __FILE__, __LINE__, g_test, #c); \
+    }                                                                      \
+  } while (0)
+
+struct TestCase {
+  const char* name;
+  void (*fn)();
+};
+static std::vector<TestCase>& tests() {
+  static std::vector<TestCase> t;
+  return t;
+}
+struct TestReg {
+  TestReg(const char* n, void (*f)()) { tests().push_back(TestCase{n, f}); }
+};
+#define TEST(n)              \
+  static void n();           \
+  static TestReg reg_##n(#n, n); \
+  static void n()
+
+static Settings with(const char* msg, uint8_t mode = Scroll, uint8_t speed = 1, uint8_t chips = 1) {
+  Settings s = defaults();
+  set_text(s.msg, msg);
+  s.mode = mode;
+  s.speed = speed;
+  s.chips = chips;
+  return s;
+}
+
+// The pixel at display column col, row row.
+static bool lit(const Engine& e, int col, int row) {
+  uint8_t fb[8][CHIPS_MAX];
+  e.frame(fb);
+  return (fb[row][col / 8] >> (7 - col % 8)) & 1;
+}
+
+// ---------------------------------------------------------------- font
+TEST(font_is_the_v10_table) {
+  CHECK(sizeof(FONT5x7) / sizeof(FONT5x7[0]) == 95);
+  // Spot values copied from BFJ_PowerMonitor_MatrixControl.cpp FONT5x7 (WLED fork 4a27110c).
+  const uint8_t A[5] = {0x7E, 0x11, 0x11, 0x11, 0x7E};
+  const uint8_t tilde[5] = {0x08, 0x04, 0x08, 0x04, 0x08};
+  const uint8_t bslash[5] = {0x02, 0x04, 0x08, 0x10, 0x20};
+  CHECK(!std::memcmp(FONT5x7['A' - 0x20], A, 5));
+  CHECK(!std::memcmp(FONT5x7['~' - 0x20], tilde, 5));
+  CHECK(!std::memcmp(FONT5x7['\\' - 0x20], bslash, 5));
+  for (int k = 0; k < 5; ++k) CHECK(FONT5x7[0][k] == 0);
+}
+
+TEST(page_preview_font_matches_the_firmware_font) {
+  std::ifstream in(g_page);
+  CHECK(in.good());
+  std::stringstream ss;
+  ss << in.rdbuf();
+  const std::string s = ss.str();
+  const size_t a = s.find("const F=[");
+  const size_t b = s.find("];", a);
+  CHECK(a != std::string::npos && b != std::string::npos);
+  if (a == std::string::npos || b == std::string::npos) return;
+  std::vector<int> v;
+  int cur = -1;
+  for (size_t i = a + 9; i < b; ++i) {
+    const char c = s[i];
+    if (c >= '0' && c <= '9') cur = (cur < 0 ? 0 : cur * 10) + (c - '0');
+    else if (cur >= 0) {
+      v.push_back(cur);
+      cur = -1;
+    }
+  }
+  CHECK(v.size() == 95 * 5);
+  if (v.size() != 95 * 5) return;
+  int bad = 0;
+  for (int g = 0; g < 95; ++g)
+    for (int k = 0; k < 5; ++k)
+      if (v[g * 5 + k] != FONT5x7[g][k]) ++bad;
+  CHECK(bad == 0);
+}
+
+// ---------------------------------------------------------------- settings (plan D1)
+TEST(messages_hold_200_characters) {
+  char dst[MSG_MAX + 1] = "";
+  std::string longer(250, 'x');
+  CHECK(set_text(dst, longer.c_str()));
+  CHECK(std::strlen(dst) == 200);
+  CHECK(!set_text(dst, longer.c_str()));  // same text: no change
+  std::string exact(200, 'y');
+  CHECK(set_text(dst, exact.c_str()) && std::strlen(dst) == 200);
+  CHECK(set_text(dst, 0) && dst[0] == 0);
+}
+
+TEST(clamp_brings_every_field_into_range) {
+  Settings s = defaults();
+  s.mode = 5;
+  s.speed = 0;
+  s.intensity = 0x1F;
+  s.chips = 0;
+  clamp(s);
+  CHECK(s.mode == 2 && s.speed == 1 && s.intensity == 0x0F && s.chips == 1);
+  s.speed = 99;
+  s.chips = 9;
+  clamp(s);
+  CHECK(s.speed == 10 && s.chips == 8);
+}
+
+// ---------------------------------------------------------------- engine (v1.0 renderMessage / updateDisplay)
+TEST(scroll_starts_blank_and_brings_the_text_in_from_the_right) {
+  Engine e;
+  e.apply(with("A"));
+  CHECK(e.length() == 8 + 6);
+  for (int c = 0; c < 8; ++c)
+    for (int r = 0; r < 8; ++r) CHECK(!lit(e, c, r));
+  for (int i = 0; i < 8; ++i) e.step();  // speed 1: one column per tick
+  CHECK(e.pos() == 8);
+  // 'A' column 0 is 0x7E: rows 1-6 lit, rows 0 and 7 dark, at the leftmost column.
+  CHECK(!lit(e, 0, 0) && lit(e, 0, 1) && lit(e, 0, 6) && !lit(e, 0, 7));
+  for (int i = 0; i < 6; ++i) e.step();
+  CHECK(e.pos() == 0);  // wraps after lead-in + 6 columns
+}
+
+TEST(speed_is_ticks_per_column) {
+  Engine e;
+  e.apply(with("AB", Scroll, 3));
+  e.step();
+  e.step();
+  CHECK(e.pos() == 0);
+  e.step();
+  CHECK(e.pos() == 1);
+}
+
+TEST(static_parks_on_the_first_text_column) {
+  Engine e;
+  e.apply(with("HI", Static, 1, 2));
+  CHECK(e.pos() == 16);
+  for (int i = 0; i < 50; ++i) e.step();
+  CHECK(e.pos() == 16);
+  CHECK(lit(e, 0, 0));  // 'H' column 0 is 0x7F
+}
+
+TEST(blink_toggles_every_speed_ticks) {
+  Engine e;
+  e.apply(with("H", Blink, 2));
+  CHECK(e.blink_visible() && lit(e, 0, 0));
+  e.step();
+  CHECK(e.blink_visible());
+  e.step();
+  CHECK(!e.blink_visible() && !lit(e, 0, 0));
+  e.step();
+  e.step();
+  CHECK(e.blink_visible());
+}
+
+TEST(unprintable_characters_show_as_question_marks) {
+  Engine e;
+  e.apply(with("\x01", Static));
+  for (int k = 0; k < 5; ++k) CHECK(e.column(static_cast<uint16_t>(8 + k)) == FONT5x7['?' - 0x20][k]);
+}
+
+TEST(empty_message_is_blank) {
+  Engine e;
+  e.apply(with("", Scroll));
+  CHECK(e.length() == 8);
+  for (int i = 0; i < 20; ++i) e.step();
+  for (int c = 0; c < 8; ++c) CHECK(!lit(e, c, 3));
+}
+
+TEST(a_200_character_message_scrolls_to_its_end) {
+  Engine e;
+  std::string m(199, 'A');
+  m += 'Z';
+  e.apply(with(m.c_str(), Scroll, 1, 8));
+  CHECK(e.length() == 64 + 6 * 200);
+  const uint16_t z = static_cast<uint16_t>(64 + 6 * 199);
+  for (int k = 0; k < 5; ++k) CHECK(e.column(static_cast<uint16_t>(z + k)) == FONT5x7['Z' - 0x20][k]);
+  CHECK(e.column(static_cast<uint16_t>(z + 5)) == 0);
+}
+
+TEST(intensity_change_keeps_the_animation) {
+  Engine e;
+  Settings s = with("ABC");
+  e.apply(s);
+  for (int i = 0; i < 5; ++i) e.step();
+  s.intensity = 2;
+  e.apply(s);
+  CHECK(e.pos() == 5);
+  set_text(s.msg, "XYZ");
+  e.apply(s);
+  CHECK(e.pos() == 0);  // a new message restarts
+}
+
+// ---------------------------------------------------------------- MAX7219 bytes
+TEST(rows_go_to_the_farthest_chip_first) {
+  uint8_t fb[8][CHIPS_MAX] = {};
+  fb[2][0] = 0xA0;
+  fb[2][1] = 0xB1;
+  fb[2][2] = 0xC2;
+  uint8_t out[GROUP_BYTES];
+  CHECK(encode_row(fb, 2, 3, out) == 6);
+  const uint8_t want[6] = {3, 0xC2, 3, 0xB1, 3, 0xA0};  // digit register 3 = row 2
+  CHECK(!std::memcmp(out, want, 6));
+}
+
+TEST(frame_on_sets_up_the_sign_every_time) {
+  Engine e;
+  Settings s = with("A", Scroll, 1, 2);
+  s.intensity = 5;
+  e.apply(s);
+  Frame f;
+  e.build(f);
+  CHECK(f.groups == 13 && f.len == 4);
+  CHECK(f.bytes[0][0] == DISPLAY_TEST && f.bytes[0][1] == 0);
+  CHECK(f.bytes[1][0] == DECODE && f.bytes[1][1] == 0);
+  CHECK(f.bytes[2][0] == SCAN_LIMIT && f.bytes[2][1] == 7);
+  CHECK(f.bytes[3][0] == INTENSITY && f.bytes[3][1] == 5 && f.bytes[3][2] == INTENSITY && f.bytes[3][3] == 5);
+  for (int r = 0; r < 8; ++r) CHECK(f.bytes[4 + r][0] == DIGIT0 + r && f.bytes[4 + r][2] == DIGIT0 + r);
+  CHECK(f.bytes[12][0] == SHUTDOWN && f.bytes[12][1] == 1);
+}
+
+TEST(frame_off_is_shutdown_only) {
+  Engine e;
+  Settings s = with("A", Scroll, 1, 4);
+  s.on = false;
+  e.apply(s);
+  Frame f;
+  e.build(f);
+  CHECK(f.groups == 1 && f.len == 8);
+  for (int c = 0; c < 4; ++c) CHECK(f.bytes[0][2 * c] == SHUTDOWN && f.bytes[0][2 * c + 1] == 0);
+}
+
+// ---------------------------------------------------------------- J4 order with the real controller (F13)
+TEST(j4_clock_is_the_f13_limit) { CHECK(J4_SPI_HZ == 1000000u); }
+
+struct Rig {
+  fake::Board b;
+  ledv20::Controller c;
+  ledv20::Analog a;
+  uint32_t t;
+  Rig() : c(b.bus), t(0) {
+    a.adc_calibrated = true;
+    a.vsys_v = a.vled_v = 24.0;
+    a.th1_valid = true;
+    a.th1_c = 30.0;
+  }
+  void ready() {
+    b.step(t);
+    c.begin(t);
+    for (int i = 0; i < 260; ++i) {
+      t += 10;
+      b.step(t);
+      c.tick(t, a);
+    }
+  }
+};
+
+// Records CS and transfers with OE_125 (U6 3h bit 2: 1 = U8 off) as the fake U6 holds it at that moment.
+struct LogPort {
+  fake::Board& b;
+  std::vector<std::string> log;
+  int nack_after = -1;  // make U6 stop answering after this many transfers
+  int transfers = 0;
+  explicit LogPort(fake::Board& board) : b(board) {}
+  int oe() const { return (b.u6.out[1] >> 2) & 1; }
+  void cs(bool high) { log.push_back(std::string(high ? "CS1" : "CS0") + "/OE" + char('0' + oe())); }
+  void transfer(const uint8_t*, size_t n) {
+    log.push_back("TX" + std::to_string(n) + "/OE" + char('0' + oe()));
+    if (++transfers == nack_after) b.bus.nack.insert(TCA9535_ADDR);
+  }
+};
+
+TEST(frame_order_cs_low_then_oe_low_then_groups_then_oe_high) {
+  Rig r;
+  r.ready();
+  CHECK(r.c.ready() && !r.c.i2c_fault());
+  Engine e;
+  e.apply(with("A", Scroll, 1, 2));
+  Frame f;
+  e.build(f);
+  ControllerGate g(r.c);
+  LogPort p(r.b);
+  CHECK(send_frame(g, p, f, r.t) == J4Result::Ok);
+  CHECK(p.log.size() == 1 + 13 * 2 + 12);
+  CHECK(p.log[0] == "CS0/OE1");  // CS low while U8 is still off
+  CHECK(p.log[1] == "TX4/OE0");  // the first group goes out with U8 on
+  CHECK(p.log[2] == "CS1/OE0");
+  CHECK(p.log[3] == "CS0/OE0" && p.log[4] == "TX4/OE0" && p.log[5] == "CS1/OE0");
+  CHECK(p.log.back() == "CS1/OE0");
+  CHECK(r.b.u6.out[1] == 0x06 && !r.c.j4_is_open());  // OE_125 high again after the frame
+  CHECK(r.b.u6.guard_violations == 0);
+}
+
+TEST(frame_is_refused_before_the_controller_is_ready) {
+  Rig r;  // no begin()
+  Engine e;
+  Frame f;
+  e.build(f);
+  ControllerGate g(r.c);
+  LogPort p(r.b);
+  CHECK(send_frame(g, p, f, r.t) == J4Result::Refused);
+  CHECK(p.transfers == 0);
+  CHECK(p.log.size() == 1 && p.log[0] == "CS0/OE1");
+}
+
+TEST(u6_lost_mid_frame_fails_the_controller) {
+  Rig r;
+  r.ready();
+  Engine e;
+  Frame f;
+  e.build(f);
+  ControllerGate g(r.c);
+  LogPort p(r.b);
+  p.nack_after = 3;
+  CHECK(send_frame(g, p, f, r.t) == J4Result::CloseFailed);
+  CHECK(r.c.i2c_fault());
+  CHECK(send_frame(g, p, f, r.t) == J4Result::Refused);  // latched until begin() again
+}
+
+int main(int argc, char** argv) {
+  g_page = argc > 1 ? argv[1] : "../../sign_htm.h";
+  for (size_t i = 0; i < tests().size(); ++i) {
+    g_test = tests()[i].name;
+    const int before = g_fail;
+    tests()[i].fn();
+    std::printf("%s %s\n", g_fail == before ? "ok  " : "FAIL", g_test);
+  }
+  std::printf("%zu tests, %d checks, %d failed\n", tests().size(), g_checks, g_fail);
+  return g_fail ? 1 : 0;
+}

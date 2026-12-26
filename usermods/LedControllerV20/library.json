@@ -1,0 +1,5 @@
+{
+  "name": "LedControllerV20",
+  "build": { "libArchive": false },
+  "dependencies": {}
+}
