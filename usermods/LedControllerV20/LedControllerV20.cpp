@@ -6,7 +6,10 @@
 // over SPI, and the JSON, Info and /sign interfaces. Pins and constants come from the board's generated
 // pins.h and board_config.h; none is typed here.
 //
-// It switches no LED channel: every channel stays off (SHDN low, OE_245 high), as in the bring-up console.
+// It switches no LED channel on. From a cold start every channel stays off (SHDN low, OE_245 high), as in
+// the bring-up console. Known gap: after a warm reset that finds a channel already lit, ledv20 keeps it on
+// and keeps OE_245 as read until its current falls below the off threshold; F15's blanking of lit channels
+// on a warm reset is not built yet (readme.md, "Known gaps").
 #include "wled.h"
 
 #include <SPI.h>

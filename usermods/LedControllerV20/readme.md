@@ -19,10 +19,21 @@ It is built in place from the board repository; this usermod holds no copy of it
 
 ## What it does not do
 
-- **It turns no LED channel on.** The strip data buffer (U7) stays disabled. Channel switching
-  from WLED is not built yet.
+- **It turns no LED channel on.** From a cold start every channel stays off and the strip data
+  buffer (U7) stays disabled. After a warm reset this is not so: see "Known gaps". Channel
+  switching from WLED is not built yet.
 - No MQTT topics of its own. WLED's `<topic>/api` carries the JSON below.
 - JSON state changes are not saved by themselves; they are kept when WLED next writes its configuration.
+
+## Known gaps
+
+- **Warm reset with a channel already lit.** If the ESP32 resets while U6 stays powered and a
+  channel is on (for example after the bring-up console), ledv20 adopts that channel as on and
+  keeps OE_245 as it read it. It turns the channel off only when its current falls below the
+  off threshold. WLED's default LED bus pin on the ESP32 is GPIO16, CH1's data pin, so WLED
+  frames can reach a lit strip through U7. F15 calls for each lit channel to be blanked on a
+  warm reset; that is not built yet. Do not flash this usermod onto a board with a lit channel
+  until it is.
 
 ## Hardware it uses
 
