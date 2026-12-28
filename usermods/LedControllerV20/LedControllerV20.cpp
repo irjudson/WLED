@@ -7,15 +7,19 @@
 // pins.h and board_config.h; none is typed here.
 //
 // It switches no LED channel on. From a cold start every channel stays off (SHDN low, OE_245 high), as in
-// the bring-up console. Known gap: after a warm reset that finds a channel already lit, ledv20 keeps it on
-// and keeps OE_245 as read until its current falls below the off threshold; F15's blanking of lit channels
-// on a warm reset is not built yet (readme.md, "Known gaps").
+// the bring-up console. After a warm reset that finds a channel already lit, ledv20 keeps it on, and OE_245
+// as read, until its current is under 1 A (F6); meanwhile every WLED frame is black, so the lit strip is
+// blanked by its own WLED bus and gets nothing else (F15). Before every frame the data and clock pins of
+// every other channel are detached from their bus and held low (F12): strip_gate.h.
 #include "wled.h"
 
 #include <SPI.h>
 #include <Wire.h>
 #include <esp_adc_cal.h>
 #include <esp_task_wdt.h>
+#include <driver/gpio.h>
+#include <esp_rom_gpio.h>
+#include <soc/gpio_sig_map.h>
 
 #include "analog.h"
 #include "board_config.h"
@@ -24,6 +28,7 @@
 #include "pins.h"
 #include "sign_engine.h"
 #include "sign_htm.h"
+#include "strip_gate.h"
 
 #ifndef ARDUINO_ARCH_ESP32
 #error "LedControllerV20 is for the ESP32 on LED Controller v2.0"
@@ -120,6 +125,30 @@ struct Snapshot {
 };
 
 TaskHandle_t g_task = nullptr;
+
+// strip_gate.h state, written by the safety task after each tick, read before every frame (one byte).
+volatile uint8_t g_gate = ledv20gate::kUnknown;
+
+struct EspGatePort {
+  // F12: detach from RMT/I2S/SPI/LEDC and hold low. The same detach NeoPixelBus does when it drops a pin
+  // (NeoEsp32RmtMethod.h, ~NeoEsp32RmtMethodBase); the IO_MUX select also covers buses on native SPI pins.
+  void hold_low(uint8_t p) {
+    const gpio_num_t g = static_cast<gpio_num_t>(p);
+    gpio_set_level(g, 0);
+    esp_rom_gpio_pad_select_gpio(p);
+    esp_rom_gpio_connect_out_signal(p, SIG_GPIO_OUT_IDX, false, false);
+    gpio_set_direction(g, GPIO_MODE_OUTPUT);
+  }
+  void black_frame() { strip.fill(0); }
+};
+
+// WLED's show callback (FX_fcn.cpp: WS2812FX::show() calls it after blending, before the buses are painted).
+// WLED's own overlays run first, so nothing is drawn after the gate.
+void on_show() {
+  handleOverlayDraw();
+  EspGatePort port;
+  ledv20gate::on_frame(g_gate, port);
+}
 
 void IRAM_ATTR on_int_or() {
   BaseType_t woken = pdFALSE;
@@ -238,6 +267,7 @@ class LedControllerV20 : public Usermod {
       const uint32_t now = millis();
       const Analog a = sample();
       ctrl_.tick(now, a);
+      g_gate = ledv20gate::state_of(ctrl_);
       sign_tick(now, last_sign, last_off);
       take_events();
       publish(a);
@@ -278,7 +308,8 @@ class LedControllerV20 : public Usermod {
   }
 
   void start() {
-    // F12 / D-002: data lines no other owner holds are driven low (R26-R33 hold them low until here).
+    // F12 / D-002: data lines no other owner holds are driven low (R26-R33 hold them low until here). Pins a
+    // WLED bus owns are held low before each of its frames by on_show(), unless a lit channel is being blanked.
     for (uint8_t p : kDataPins) {
       if (PinManager::isPinAllocated(p)) continue;
       pinMode(p, OUTPUT);
@@ -315,9 +346,11 @@ class LedControllerV20 : public Usermod {
     // F6: U6 first, here in setup().
     const uint32_t now = millis();
     ctrl_.begin(now);
+    g_gate = ledv20gate::state_of(ctrl_);
     if (!senses) {
       // Without its own senses the controller cannot watch a channel: every channel off, nothing else.
       ctrl_.all_off(Why::UserOff, now);
+      g_gate = ledv20gate::state_of(ctrl_);
       why_ = "stopped: a sense pin (GPIO" LEDV20_STR(PIN_VSYS_SENSE) "/" LEDV20_STR(PIN_VLED_SENSE) "/" LEDV20_STR(PIN_NTC_SENSE) "/" LEDV20_STR(PIN_INT_OR) ") is in use; all channels off";
       return;
     }
@@ -341,6 +374,7 @@ class LedControllerV20 : public Usermod {
  public:
   void setup() override {
     ensure_mutex();
+    strip.setShowCallback(on_show);  // before U6 is read: frames black, no pin touched (strip_gate.h)
     start();
   }
 
@@ -349,6 +383,7 @@ class LedControllerV20 : public Usermod {
       server.on("/sign", HTTP_GET, [](AsyncWebServerRequest* r) { r->send_P(200, "text/html", LEDV20_SIGN_HTM); });
       route_ = true;
     }
+    if (ledv20gate::blanking(g_gate)) strip.trigger();  // keep black frames going even with WLED off (F6)
     if (millis() - last_btn_check_ > 1000) {  // a saved hardware page can bring button 0 back
       last_btn_check_ = millis();
       refuse_gpio0_button();
@@ -398,6 +433,13 @@ class LedControllerV20 : public Usermod {
     if (btn0_refused_) user.createNestedArray(F("Button on GPIO0")).add(F("refused (F14)"));
     if (!started_) return;
     if (!s.adc_cal) user.createNestedArray(F("ADC calibration")).add(F("none: channels stay off (F3)"));
+    const uint8_t gate = g_gate;
+    if (ledv20gate::blanking(gate)) {
+      String lit;
+      for (int c = 0; c < NCH; ++c)
+        if ((gate >> c) & 1) lit += String(lit.length() ? ", " : "") + kInaName[c];
+      user.createNestedArray(F("Warm reset")).add(lit + F(" found lit: frames black until under 1 A (F6)"));
+    }
     for (int i = 0; i < NINA; ++i) {
       JsonArray a = user.createNestedArray(kInaName[i]);
       if (!s.ina_ok[i] || !s.m[i].ok) {

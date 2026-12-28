@@ -1,5 +1,6 @@
-// Host tests for LedControllerV20: the sign engine (sign_engine.h) and the J4 frame order (j4_frame.h), the
-// latter against the real board library ledv20 on the board repository's fake I2C board (fake_board.h).
+// Host tests for LedControllerV20: the sign engine (sign_engine.h), the J4 frame order (j4_frame.h) and the
+// strip data gate (strip_gate.h), the last two against the real board library ledv20 on the board repository's
+// fake I2C board (fake_board.h).
 // Build and run: `make -C usermods/LedControllerV20/test/host test`.
 #include <cstdio>
 #include <cstring>
@@ -14,6 +15,7 @@
 #include "j4_frame.h"
 #include "pins.h"
 #include "sign_engine.h"
+#include "strip_gate.h"
 
 using namespace ledv20sign;
 
@@ -338,6 +340,197 @@ TEST(u6_lost_mid_frame_fails_the_controller) {
   CHECK(send_frame(g, p, f, r.t) == J4Result::CloseFailed);
   CHECK(r.c.i2c_fault());
   CHECK(send_frame(g, p, f, r.t) == J4Result::Refused);  // latched until begin() again
+}
+
+// ---------------------------------------------------------------- strip data gate (F6, F11, F12, F15)
+// The frame path on the board: a WLED bus on one GPIO sends each frame unless that pin is held low; U7 passes it
+// to the channel's terminal only while OE_245 (U6 P11: 3h bit 1, 7h bit 1) is driven low. `held` is cleared
+// before every frame, as if WLED re-created its buses each time: the gate must hold the pins again every frame.
+struct WledPath {
+  fake::Board& b;
+  std::vector<uint32_t> px;
+  bool held[40];
+  int blacks;
+  WledPath(fake::Board& board, size_t n) : b(board), px(n, 0), blacks(0) { clear(); }
+  void clear() {
+    for (bool& h : held) h = false;
+  }
+  void hold_low(uint8_t p) { held[p] = true; }
+  void black_frame() {
+    for (uint32_t& v : px) v = 0;
+    ++blacks;
+  }
+  bool oe245_low() const { return !((b.u6.cfg[1] >> 1) & 1) && !((b.u6.out[1] >> 1) & 1); }
+  bool black() const {
+    for (uint32_t v : px)
+      if (v) return false;
+    return true;
+  }
+};
+
+// What reached the strip on the channel that a WLED bus on `pin` feeds.
+struct Seen {
+  int frames = 0, nonblack = 0;
+  int64_t first_black_t = -1;
+};
+
+static const uint32_t kOrange = 0x00FF8000;  // WLED's own frame content
+
+static void wled_frame(uint8_t gate, WledPath& w, uint8_t pin, Seen& s, uint32_t t) {
+  w.clear();
+  for (uint32_t& v : w.px) v = kOrange;
+  ledv20gate::on_frame(gate, w);
+  if (w.held[pin] || !w.oe245_low()) return;  // nothing leaves U7 toward that strip
+  ++s.frames;
+  if (!w.black()) ++s.nonblack;
+  else if (s.first_black_t < 0) s.first_black_t = t;
+}
+
+// A warm reset: U6 configured, the channels in `lit` on, OE_245 low (U7 driving), as a reset mid-frame leaves it
+// (F15, DEFECT_REGISTER line 8073-8075).
+static void warm(Rig& r, uint8_t lit, double amps) {
+  r.b.u6.cfg[0] = 0xF0;
+  r.b.u6.cfg[1] = 0xF9;
+  r.b.u6.out[0] = lit;
+  r.b.u6.out[1] = 0x04;
+  r.b.pgood_delay_ms = 0;
+  for (int c = 0; c < 4; ++c) {
+    r.b.ina[c].set_volts(24.0);
+    r.b.ina[c].set_amps((lit >> c) & 1 ? amps : 0.0);
+  }
+}
+
+static bool all_held_but(const WledPath& w, int ch) {
+  for (int c = 0; c < 4; ++c) {
+    const bool want = c != ch;
+    if (w.held[ledv20gate::kPins[c][0]] != want || w.held[ledv20gate::kPins[c][1]] != want) return false;
+  }
+  return true;
+}
+
+TEST(gate_pins_are_the_f12_list) {
+  // DEFECT_REGISTER line 7094-7095: GPIO16/GPIO4 (CH1), GPIO17/GPIO27 (CH2), GPIO25/GPIO14 (CH3), GPIO26/GPIO12 (CH4).
+  const uint8_t want[4][2] = {{16, 4}, {17, 27}, {25, 14}, {26, 12}};
+  for (int c = 0; c < 4; ++c) CHECK(ledv20gate::kPins[c][0] == want[c][0] && ledv20gate::kPins[c][1] == want[c][1]);
+}
+
+TEST(warm_lit_ch1_with_a_wled_bus_on_gpio16_sees_only_black_then_goes_off) {
+  Rig r;
+  warm(r, 0x01, 3.0);
+  r.b.step(0);
+  CHECK(r.c.begin(0));
+  uint8_t g = ledv20gate::state_of(r.c);
+  CHECK(g == 0x01 && ledv20gate::blanking(g));
+  CHECK(r.b.shdn(0) && r.b.u6.out[1] == 0x04);  // F6: SHDN and OE_245 as read
+  WledPath w(r.b, 60);
+  Seen s;
+  // 3 A: the library keeps CH1 on (F6/F11: off only under 1 A); every frame that reaches it is black.
+  for (int i = 0; i < 30; ++i) {
+    r.t += 10;
+    wled_frame(g, w, PIN_LED_DAT1, s, r.t);
+    r.b.step(r.t);
+    r.c.tick(r.t, r.a);
+    g = ledv20gate::state_of(r.c);
+  }
+  CHECK(r.c.channel(0).state == ledv20::ChState::On && r.b.shdn(0));
+  CHECK(s.frames == 30 && s.nonblack == 0);
+  CHECK(all_held_but(w, 0));  // F12: the three off channels' DAT and CLK held low
+  // The strip goes dark under the black frames: under 1 A, SHDN low, OE_245 high.
+  r.b.ina[0].set_amps(0.05);
+  int64_t t_off = -1;
+  for (int i = 0; i < 30; ++i) {
+    r.t += 10;
+    wled_frame(g, w, PIN_LED_DAT1, s, r.t);
+    r.b.step(r.t);
+    r.c.tick(r.t, r.a);
+    g = ledv20gate::state_of(r.c);
+    if (t_off < 0 && !r.b.shdn(0)) t_off = r.t;
+  }
+  CHECK(r.c.channel(0).state == ledv20::ChState::Off && r.c.channel(0).why == ledv20::Why::WarmIdle);
+  CHECK(t_off > 0 && s.first_black_t >= 0 && s.first_black_t < t_off);  // F15: blanked before SHDN low
+  CHECK((r.b.u6.out[1] >> 1) & 1);                                      // F12: OE_245 high, nothing is on
+  CHECK(g == 0 && !ledv20gate::blanking(g));
+  const int blacks = w.blacks;
+  wled_frame(g, w, PIN_LED_DAT1, s, r.t);
+  CHECK(all_held_but(w, -1));  // CH1 is off now: its pins are held too (F12)
+  CHECK(w.blacks == blacks);   // frames are no longer forced black
+  CHECK(s.nonblack == 0);
+  CHECK(r.b.u6.guard_violations == 0);
+}
+
+TEST(warm_lit_ch2_keeps_a_wled_bus_on_gpio16_off_ch1) {
+  // OE_245 is shared by all eight lines (F12, line 7087-7089): while it is low for CH2, CH1 (off) must get nothing.
+  Rig r;
+  warm(r, 0x02, 3.0);
+  r.b.step(0);
+  CHECK(r.c.begin(0));
+  uint8_t g = ledv20gate::state_of(r.c);
+  CHECK(g == 0x02);
+  WledPath w(r.b, 60);
+  Seen ch1, ch2;
+  for (int i = 0; i < 20; ++i) {
+    r.t += 10;
+    CHECK(w.oe245_low());
+    wled_frame(g, w, PIN_LED_DAT1, ch1, r.t);  // the default WLED bus, GPIO16 (wled00/const.h:683)
+    wled_frame(g, w, PIN_LED_DAT2, ch2, r.t);  // a second bus on CH2's own pin
+    r.b.step(r.t);
+    r.c.tick(r.t, r.a);
+    g = ledv20gate::state_of(r.c);
+  }
+  CHECK(ch1.frames == 0);
+  CHECK(ch2.frames == 20 && ch2.nonblack == 0);
+  CHECK(all_held_but(w, 1));
+}
+
+TEST(cold_start_is_unchanged_and_holds_every_channel_pin) {
+  Rig r;
+  r.b.step(0);
+  CHECK(r.c.begin(0));
+  // REVISION_PROPOSAL 7 step 3 (lines 807-808): 02h=00h, 03h=06h, 04h=05h=00h, then 06h=F0h, 07h=F9h; nothing else.
+  std::vector<std::pair<uint8_t, uint8_t> > want;
+  want.push_back(std::make_pair(2, 0x00));
+  want.push_back(std::make_pair(3, 0x06));
+  want.push_back(std::make_pair(4, 0x00));
+  want.push_back(std::make_pair(5, 0x00));
+  want.push_back(std::make_pair(6, 0xF0));
+  want.push_back(std::make_pair(7, 0xF9));
+  CHECK(r.b.u6.writes == want);
+  const uint8_t g = ledv20gate::state_of(r.c);
+  CHECK(g == 0 && !ledv20gate::blanking(g));
+  WledPath w(r.b, 60);
+  Seen s;
+  wled_frame(g, w, PIN_LED_DAT1, s, r.t);
+  CHECK(w.blacks == 0 && w.px[0] == kOrange);  // WLED's frame is left as it is
+  CHECK(!w.oe245_low() && s.frames == 0);      // U7 off (OE_245 high), as before
+  CHECK(all_held_but(w, -1));                  // F12: every channel pin held low, a bus's pins too
+}
+
+TEST(before_the_controller_reads_u6_frames_are_black_and_no_pin_is_touched) {
+  fake::Board b;
+  WledPath w(b, 8);
+  for (uint32_t& v : w.px) v = kOrange;
+  ledv20gate::on_frame(ledv20gate::kUnknown, w);
+  CHECK(w.black() && w.blacks == 1);
+  for (bool h : w.held) CHECK(!h);
+  CHECK(!ledv20gate::blanking(ledv20gate::kUnknown));
+}
+
+TEST(i2c_error_while_blanking_holds_every_channel_pin) {
+  Rig r;
+  warm(r, 0x01, 3.0);
+  r.b.step(0);
+  CHECK(r.c.begin(0));
+  r.b.bus.nack.insert(TCA9535_ADDR);
+  r.t += 10;
+  r.b.step(r.t);
+  r.c.tick(r.t, r.a);
+  CHECK(r.c.i2c_fault() && r.c.channel(0).state == ledv20::ChState::Faulted);
+  const uint8_t g = ledv20gate::state_of(r.c);
+  CHECK(g == 0);
+  WledPath w(r.b, 8);
+  Seen s;
+  wled_frame(g, w, PIN_LED_DAT1, s, r.t);
+  CHECK(all_held_but(w, -1) && s.frames == 0);  // U6 cannot be reached: no data to any strip
 }
 
 int main(int argc, char** argv) {

@@ -16,24 +16,45 @@ It is built in place from the board repository; this usermod holds no copy of it
   messages of up to 200 characters, sign on/off.
 - Serves the sign page at `/sign`.
 - Refuses a WLED button on GPIO0.
+- Before every WLED frame, holds the data and clock pins of each channel that is off low, detached
+  from their LED bus.
+- After a warm reset that finds a channel already lit, makes every WLED frame black until that
+  channel is off (see "Warm reset").
 
 ## What it does not do
 
 - **It turns no LED channel on.** From a cold start every channel stays off and the strip data
-  buffer (U7) stays disabled. After a warm reset this is not so: see "Known gaps". Channel
-  switching from WLED is not built yet.
+  buffer (U7) stays disabled. Channel switching from WLED is not built yet.
 - No MQTT topics of its own. WLED's `<topic>/api` carries the JSON below.
 - JSON state changes are not saved by themselves; they are kept when WLED next writes its configuration.
 
+## Warm reset
+
+The expander (U6) keeps its outputs through an ESP32 reset, so a channel can still be on when
+WLED starts. The board library then keeps that channel on, and the data buffer's enable (OE_245)
+as it was, until the channel draws under 1 A. Meanwhile:
+
+- every WLED frame is black, so the strip is blanked by the WLED bus on its own pins and gets
+  nothing else;
+- WLED keeps sending frames, even when it is off;
+- the data and clock pins of every other channel are held low;
+- WLED's Info panel shows "Warm reset: CHn found lit".
+
+Under 1 A the channel goes off, its pins are held low too, and frames are no longer forced black.
+
 ## Known gaps
 
-- **Warm reset with a channel already lit.** If the ESP32 resets while U6 stays powered and a
-  channel is on (for example after the bring-up console), ledv20 adopts that channel as on and
-  keeps OE_245 as it read it. It turns the channel off only when its current falls below the
-  off threshold. WLED's default LED bus pin on the ESP32 is GPIO16, CH1's data pin, so WLED
-  frames can reach a lit strip through U7. F15 calls for each lit channel to be blanked on a
-  warm reset; that is not built yet. Do not flash this usermod onto a board with a lit channel
-  until it is.
+- **A lit channel that cannot be blanked stays on.** The channel goes off only under 1 A. It
+  stays on, and WLED's frames stay black, while any of these holds: no WLED bus is on its data
+  pin; the bus is shorter than the strip or set to another LED type; OE_245 was high at the
+  reset (the board library never lowers it, so U7 passes no data); the strip draws 1 A or more
+  when dark. Power the board off to clear it.
+- **Bit-banged buses are not detached.** Holding a pin low stops buses that drive it through a
+  peripheral (RMT, I2S, SPI, LEDC). A software-SPI bus drives the pin directly, so its black
+  frames can still reach an off channel while OE_245 is low.
+- **The last frame before SHDN goes low.** A black frame already sent when the channel goes off
+  can still reach it if another lit channel keeps OE_245 low.
+- Not run on a board yet.
 
 ## Hardware it uses
 
