@@ -8,8 +8,9 @@
 //
 // It switches no LED channel on. From a cold start every channel stays off (SHDN low, OE_245 high), as in
 // the bring-up console. After a warm reset that finds a channel already lit, ledv20 keeps it on, and OE_245
-// as read, until its current is under 1 A (F6); meanwhile every WLED frame is black, so the lit strip is
-// blanked by its own WLED bus and gets nothing else (F15). Before every frame the data and clock pins of
+// as read, until its current is under 1 A (F6) or a set time has passed (warmOffS, default 10 s), when it goes
+// off anyway by the normal off path; meanwhile every WLED frame is black, so the lit strip is blanked by its own
+// WLED bus and gets nothing else (F15). Before every frame the data and clock pins of
 // every other channel are detached from their bus and held low (F12): strip_gate.h.
 #include "wled.h"
 
@@ -119,6 +120,8 @@ struct Snapshot {
   Measure m[NINA] = {};
   bool ina_ok[NINA] = {};
   ChState st[NCH] = {};
+  Channel ch[NCH] = {};
+  uint32_t warm_off_ms = 0;
   char event[72] = "";
   uint32_t frames = 0, refused = 0;
   J4Result j4 = J4Result::Ok;
@@ -172,6 +175,8 @@ class LedControllerV20 : public Usermod {
   SemaphoreHandle_t mu_ = nullptr;
   Settings want_ = defaults();
   bool want_dirty_ = true;
+  uint16_t warm_off_s_ = ledv20gate::kWarmOffDefaultS;  // warm-reset force-off, seconds
+  bool warm_dirty_ = true;
   Snapshot snap_;
 
   // Safety-task state. The controller is the only user of U6 and the INA237s once setup() has run.
@@ -218,6 +223,10 @@ class LedControllerV20 : public Usermod {
       eng_.apply(want_);
       want_dirty_ = false;
     }
+    if (warm_dirty_) {
+      ctrl_.set_warm_off_ms(warm_off_s_ * 1000u);
+      warm_dirty_ = false;
+    }
     snap_.ready = ctrl_.ready();
     snap_.i2c_fault = ctrl_.i2c_fault();
     snap_.adc_cal = adc_cal_;
@@ -231,7 +240,11 @@ class LedControllerV20 : public Usermod {
       snap_.m[i] = ctrl_.measure(i);
       snap_.ina_ok[i] = ctrl_.ina_ready(i);
     }
-    for (int c = 0; c < NCH; ++c) snap_.st[c] = ctrl_.channel(c).state;
+    for (int c = 0; c < NCH; ++c) {
+      snap_.st[c] = ctrl_.channel(c).state;
+      snap_.ch[c] = ctrl_.channel(c);
+    }
+    snap_.warm_off_ms = ctrl_.warm_off_ms();
     memcpy(snap_.event, event_, sizeof(event_));
     snap_.frames = frames_;
     snap_.refused = refused_;
@@ -343,7 +356,13 @@ class LedControllerV20 : public Usermod {
     analogSetPinAttenuation(PIN_NTC_SENSE, ADC_11db);
     pinMode(PIN_INT_OR, INPUT);  // R16 pull-up
 
-    // F6: U6 first, here in setup().
+    // F6: U6 first, here in setup(). The force-off time is set before begin() starts its clock; readFromConfig()
+    // ran before setup() (wled.cpp:484, :501).
+    if (xSemaphoreTake(mu_, portMAX_DELAY) == pdTRUE) {
+      ctrl_.set_warm_off_ms(warm_off_s_ * 1000u);
+      warm_dirty_ = false;
+      xSemaphoreGive(mu_);
+    }
     const uint32_t now = millis();
     ctrl_.begin(now);
     g_gate = ledv20gate::state_of(ctrl_);
@@ -433,13 +452,9 @@ class LedControllerV20 : public Usermod {
     if (btn0_refused_) user.createNestedArray(F("Button on GPIO0")).add(F("refused (F14)"));
     if (!started_) return;
     if (!s.adc_cal) user.createNestedArray(F("ADC calibration")).add(F("none: channels stay off (F3)"));
-    const uint8_t gate = g_gate;
-    if (ledv20gate::blanking(gate)) {
-      String lit;
-      for (int c = 0; c < NCH; ++c)
-        if ((gate >> c) & 1) lit += String(lit.length() ? ", " : "") + kInaName[c];
-      user.createNestedArray(F("Warm reset")).add(lit + F(" found lit: frames black until under 1 A (F6)"));
-    }
+    char warm[160];
+    if (ledv20gate::warm_note(g_gate, s.ch, s.warm_off_ms, warm, sizeof(warm))[0])
+      user.createNestedArray(F("Warm reset")).add(String(warm));
     for (int i = 0; i < NINA; ++i) {
       JsonArray a = user.createNestedArray(kInaName[i]);
       if (!s.ina_ok[i] || !s.m[i].ok) {
@@ -471,6 +486,7 @@ class LedControllerV20 : public Usermod {
     top["matrixMode"] = want_.mode;
     top["matrixSpeed"] = want_.speed;
     top["matrixMsg"] = static_cast<const char*>(want_.msg);
+    top["warmOffS"] = warm_off_s_;
     xSemaphoreGive(mu_);
   }
 
@@ -486,9 +502,13 @@ class LedControllerV20 : public Usermod {
     ok &= getJsonValue(top["matrixSpeed"], s.speed, static_cast<uint8_t>(3));
     if (!top["matrixMsg"].isNull()) set_text(s.msg, top["matrixMsg"].as<const char*>());
     clamp(s);
+    long warm_s = ledv20gate::kWarmOffDefaultS;
+    ok &= getJsonValue(top["warmOffS"], warm_s, static_cast<long>(ledv20gate::kWarmOffDefaultS));
     if (xSemaphoreTake(mu_, portMAX_DELAY) == pdTRUE) {
       want_ = s;
       want_dirty_ = true;
+      warm_off_s_ = ledv20gate::clamp_warm_off_s(warm_s);
+      warm_dirty_ = true;
       xSemaphoreGive(mu_);
     }
     return ok;
@@ -500,6 +520,7 @@ class LedControllerV20 : public Usermod {
     oappend(F("addInfo('LedControllerV20:matrixMsg',1,'<br>up to 200 characters; <a href=\"/sign\" target=\"_blank\">sign page</a>');"));
     oappend(F("addInfo('LedControllerV20:matrixSpeed',1,'1 = fastest, 10 = slowest');"));
     oappend(F("addInfo('LedControllerV20:matrixChips',1,'8x8 modules, 1-8');"));
+    oappend(F("addInfo('LedControllerV20:warmOffS',1,'s, 1-600: a channel found lit at a warm reset goes off after this even at 1 A or more');"));
   }
 
   uint16_t getId() override { return USERMOD_ID_LEDCONTROLLERV20; }

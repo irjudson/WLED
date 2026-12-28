@@ -533,6 +533,191 @@ TEST(i2c_error_while_blanking_holds_every_channel_pin) {
   CHECK(all_held_but(w, -1) && s.frames == 0);  // U6 cannot be reached: no data to any strip
 }
 
+// ---------------------------------------------------------------- warm-reset force-off (F6 timeout)
+// A channel found lit that never reads under 1 A goes off by the normal off path once the timeout has run from
+// begin(); owner decision 2026-12-28 ("Add a timeout"). Frames are then no longer forced black.
+
+static std::string note(const Rig& r) {
+  ledv20::Channel ch[ledv20::NCH];
+  for (int c = 0; c < ledv20::NCH; ++c) ch[c] = r.c.channel(c);
+  char buf[160];
+  return ledv20gate::warm_note(ledv20gate::state_of(r.c), ch, r.c.warm_off_ms(), buf, sizeof(buf));
+}
+
+// One 10 ms step: a WLED frame toward `pin` with the gate as it stands, then the board and the controller.
+static void step(Rig& r, uint8_t& g, WledPath& w, uint8_t pin, Seen& s) {
+  r.t += 10;
+  wled_frame(g, w, pin, s, r.t);
+  r.b.step(r.t);
+  r.c.tick(r.t, r.a);
+  g = ledv20gate::state_of(r.c);
+}
+
+static bool saw(ledv20::Controller& c, ledv20::Why why) {
+  ledv20::Event e;
+  bool hit = false;
+  while (c.pop_event(e)) hit = hit || e.why == why;
+  return hit;
+}
+
+TEST(warm_off_setting_defaults_to_10_s_and_clamps_to_1_600) {
+  CHECK(ledv20gate::kWarmOffDefaultS == 10);
+  CHECK(ledv20gate::clamp_warm_off_s(0) == 1 && ledv20gate::clamp_warm_off_s(-5) == 1);
+  CHECK(ledv20gate::clamp_warm_off_s(10) == 10 && ledv20gate::clamp_warm_off_s(601) == 600);
+  fake::Board b;
+  ledv20::Controller c(b.bus);
+  CHECK(c.warm_off_ms() == 0);  // the library alone (bring-up console): no timeout, as before
+}
+
+TEST(warm_stuck_at_1_a_goes_off_at_the_timeout_not_before) {
+  Rig r;
+  warm(r, 0x01, 1.0);  // F11: off only under 1 A, so 1.0 A keeps it on
+  r.c.set_warm_off_ms(10000);
+  r.b.step(0);
+  CHECK(r.c.begin(0));
+  uint8_t g = ledv20gate::state_of(r.c);
+  WledPath w(r.b, 60);
+  Seen s;
+  int64_t t_off = -1;
+  while (r.t < 12000) {
+    step(r, g, w, PIN_LED_DAT1, s);
+    if (t_off < 0 && !r.b.shdn(0)) t_off = r.t;
+    if (r.t == 9990) {
+      CHECK(r.c.channel(0).state == ledv20::ChState::On && r.b.shdn(0) && ledv20gate::blanking(g));
+      CHECK(note(r) == "CH1 found lit: frames black until under 1 A, at most 10 s (F6)");
+    }
+  }
+  CHECK(t_off == 10000);  // not before the timeout, and on the first tick at it
+  CHECK(r.c.channel(0).state == ledv20::ChState::Off && r.c.channel(0).why == ledv20::Why::WarmTimeout);
+  CHECK(r.c.channel(0).adopted_for_ms == 10000);
+  CHECK(!r.c.i2c_fault());
+  CHECK((r.b.u6.out[1] >> 1) & 1);  // normal off path: OE_245 high once nothing is on (F12)
+  CHECK(g == 0 && !ledv20gate::blanking(g));
+  CHECK(s.frames > 0 && s.nonblack == 0);  // every frame that reached CH1 while it was lit was black
+  const int blacks = w.blacks;
+  wled_frame(g, w, PIN_LED_DAT1, s, r.t);
+  CHECK(all_held_but(w, -1));  // its pins are held low like any off channel
+  CHECK(w.blacks == blacks);   // frames are no longer forced black
+  CHECK(note(r) == "CH1 forced off after 10 s");
+  CHECK(saw(r.c, ledv20::Why::WarmTimeout));
+  CHECK(r.b.u6.guard_violations == 0);
+}
+
+TEST(warm_under_1_a_before_the_timeout_takes_todays_path_and_no_forced_off_note) {
+  Rig r;
+  warm(r, 0x01, 3.0);
+  r.c.set_warm_off_ms(10000);
+  r.b.step(0);
+  CHECK(r.c.begin(0));
+  uint8_t g = ledv20gate::state_of(r.c);
+  WledPath w(r.b, 60);
+  Seen s;
+  int64_t t_off = -1;
+  bool forced_note = false;
+  while (r.t < 12000) {
+    if (r.t == 2000) {
+      CHECK(note(r) == "CH1 found lit: frames black until under 1 A, at most 10 s (F6)");
+      r.b.ina[0].set_amps(0.05);  // the black frames took effect
+    }
+    step(r, g, w, PIN_LED_DAT1, s);
+    if (t_off < 0 && !r.b.shdn(0)) t_off = r.t;
+    forced_note = forced_note || note(r).find("forced off") != std::string::npos;
+  }
+  CHECK(t_off > 2000 && t_off <= 2200);  // the next CH1 result after the drop (one result per 50 ms)
+  CHECK(r.c.channel(0).state == ledv20::ChState::Off && r.c.channel(0).why == ledv20::Why::WarmIdle);
+  CHECK(r.c.channel(0).adopted_for_ms == static_cast<uint32_t>(t_off));
+  CHECK(!forced_note && note(r).empty());
+  CHECK(!saw(r.c, ledv20::Why::WarmTimeout));
+  CHECK(s.nonblack == 0);
+}
+
+TEST(two_channels_lit_each_goes_off_by_its_own_path) {
+  {  // CH1 drops under 1 A at 3 s, CH2 stays at 2 A
+    Rig r;
+    warm(r, 0x03, 2.0);
+    r.c.set_warm_off_ms(10000);
+    r.b.step(0);
+    CHECK(r.c.begin(0));
+    uint8_t g = ledv20gate::state_of(r.c);
+    CHECK(g == 0x03);
+    WledPath w(r.b, 60);
+    Seen ch1, ch2;
+    int64_t t1 = -1, t2 = -1;
+    while (r.t < 12000) {
+      if (r.t == 3000) r.b.ina[0].set_amps(0.05);
+      wled_frame(g, w, PIN_LED_DAT1, ch1, r.t + 10);
+      step(r, g, w, PIN_LED_DAT2, ch2);
+      if (t1 < 0 && !r.b.shdn(0)) t1 = r.t;
+      if (t2 < 0 && !r.b.shdn(1)) t2 = r.t;
+      if (r.t == 5000) {
+        CHECK(g == 0x02 && w.oe245_low());  // CH2 still lit: OE_245 stays low, frames still black
+        CHECK(note(r) == "CH2 found lit: frames black until under 1 A, at most 10 s (F6)");
+        CHECK(all_held_but(w, 1));  // CH1 off: its pins held low
+      }
+    }
+    CHECK(t1 > 3000 && t1 <= 3200);
+    CHECK(t2 == 10000);
+    CHECK(r.c.channel(0).why == ledv20::Why::WarmIdle && r.c.channel(1).why == ledv20::Why::WarmTimeout);
+    CHECK(r.c.channel(1).state == ledv20::ChState::Off);
+    CHECK((r.b.u6.out[1] >> 1) & 1);
+    CHECK(g == 0 && note(r) == "CH2 forced off after 10 s");
+    CHECK(ch1.nonblack == 0 && ch2.nonblack == 0);
+  }
+  {  // both stay at 2 A: both off on the same tick
+    Rig r;
+    warm(r, 0x03, 2.0);
+    r.c.set_warm_off_ms(10000);
+    r.b.step(0);
+    CHECK(r.c.begin(0));
+    uint8_t g = ledv20gate::state_of(r.c);
+    WledPath w(r.b, 60);
+    Seen s;
+    int64_t t1 = -1, t2 = -1;
+    while (r.t < 12000) {
+      step(r, g, w, PIN_LED_DAT1, s);
+      if (t1 < 0 && !r.b.shdn(0)) t1 = r.t;
+      if (t2 < 0 && !r.b.shdn(1)) t2 = r.t;
+    }
+    CHECK(t1 == 10000 && t2 == 10000);
+    CHECK(r.c.channel(0).why == ledv20::Why::WarmTimeout && r.c.channel(1).why == ledv20::Why::WarmTimeout);
+    CHECK((r.b.u6.out[1] >> 1) & 1);
+    CHECK(note(r) == "CH1 forced off after 10 s; CH2 forced off after 10 s");
+  }
+}
+
+TEST(i2c_error_at_the_force_off_turns_every_channel_off) {
+  Rig r;
+  warm(r, 0x03, 2.0);
+  r.c.set_warm_off_ms(10000);
+  r.b.step(0);
+  CHECK(r.c.begin(0));
+  uint8_t g = ledv20gate::state_of(r.c);
+  WledPath w(r.b, 60);
+  Seen s;
+  while (r.t < 9990) step(r, g, w, PIN_LED_DAT1, s);
+  CHECK(r.b.shdn(0) && r.b.shdn(1) && !r.c.i2c_fault());
+  saw(r.c, ledv20::Why::None);  // drop earlier events
+  r.b.bus.nack_write.insert(std::make_pair(static_cast<uint8_t>(TCA9535_ADDR), static_cast<uint8_t>(2)));  // U6 OUT0
+  step(r, g, w, PIN_LED_DAT1, s);  // t = 10000: the force-off's SHDN write fails
+  CHECK(r.c.i2c_fault());
+  for (int c = 0; c < 2; ++c)
+    CHECK(r.c.channel(c).state == ledv20::ChState::Faulted && r.c.channel(c).why == ledv20::Why::I2cError);
+  CHECK(note(r).empty());  // not reported as forced off: the write did not land
+  CHECK(g == 0);
+  wled_frame(g, w, PIN_LED_DAT1, s, r.t);
+  CHECK(all_held_but(w, -1));  // no data toward any strip
+  ledv20::Event e;
+  bool i2c = false, timeout = false;
+  while (r.c.pop_event(e)) {
+    i2c = i2c || e.why == ledv20::Why::I2cError;
+    timeout = timeout || e.why == ledv20::Why::WarmTimeout;
+  }
+  CHECK(i2c && !timeout);
+  r.b.bus.nack_write.clear();  // U6 answers again: SHDN low is retried on the next tick
+  step(r, g, w, PIN_LED_DAT1, s);
+  CHECK(!r.b.shdn(0) && !r.b.shdn(1));
+}
+
 int main(int argc, char** argv) {
   g_page = argc > 1 ? argv[1] : "../../sign_htm.h";
   for (size_t i = 0; i < tests().size(); ++i) {
